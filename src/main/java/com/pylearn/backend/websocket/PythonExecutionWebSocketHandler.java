@@ -30,7 +30,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Pattern;
 
 @Component
 public class PythonExecutionWebSocketHandler extends TextWebSocketHandler {
@@ -90,7 +89,15 @@ public class PythonExecutionWebSocketHandler extends TextWebSocketHandler {
             String type = String.valueOf(payload.getOrDefault("type", ""));
 
             switch (type) {
-                case "run" -> handleRunCommand(session, payload);
+                case "run" -> {
+                    try {
+                        handleRunCommand(session, payload);
+                    } catch (Exception e) {
+                        stopSessionProcess(session, "failed");
+                        sendJson(session, Map.of("type", "stderr", "data", "Python could not start. Check the local runtime and try again.\n"));
+                        sendJson(session, Map.of("type", "exit", "code", 1, "durationMs", 0));
+                    }
+                }
                 case "stdin" -> handleStdinCommand(session, payload);
                 case "stop" -> stopSessionProcess(session, "stopped");
                 case "check_challenge" -> handleCheckChallenge(session, payload);
@@ -167,36 +174,31 @@ public class PythonExecutionWebSocketHandler extends TextWebSocketHandler {
 
         StringBuilder stderrAcc = new StringBuilder();
 
-        // Stream stdout & detect INPUT_SIGNAL
-        executor.submit(() -> {
+        Future<?> stdout = executor.submit(() -> {
             try (InputStreamReader reader = new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8)) {
                 char[] buf = new char[1024];
+                StringBuilder pending = new StringBuilder();
                 int n;
                 while ((n = reader.read(buf)) != -1) {
-                    String chunk = new String(buf, 0, n);
-                    if (chunk.contains(INPUT_SIGNAL)) {
-                        String[] parts = chunk.split(Pattern.quote(INPUT_SIGNAL), -1);
-                        for (int i = 0; i < parts.length; i++) {
-                            if (!parts[i].isEmpty()) {
-                                sendJson(session, Map.of("type", "stdout", "data", parts[i]));
-                            }
-                            if (i < parts.length - 1) {
-                                sendJson(session, Map.of(
-                                        "type", "input_request",
-                                        "status", "waiting_input"
-                                ));
-                            }
-                        }
-                    } else {
-                        sendJson(session, Map.of("type", "stdout", "data", chunk));
+                    pending.append(buf, 0, n);
+                    int marker;
+                    while ((marker = pending.indexOf(INPUT_SIGNAL)) >= 0) {
+                        sendStdout(session, process, pending.substring(0, marker));
+                        sendRunJson(session, process, Map.of("type", "input_request", "status", "waiting_input"));
+                        pending.delete(0, marker + INPUT_SIGNAL.length());
                     }
+                    int keep = Math.min(pending.length(), INPUT_SIGNAL.length() - 1);
+                    while (keep > 0 && !INPUT_SIGNAL.startsWith(pending.substring(pending.length() - keep))) keep--;
+                    int emit = pending.length() - keep;
+                    sendStdout(session, process, pending.substring(0, emit));
+                    pending.delete(0, emit);
                 }
+                sendStdout(session, process, pending.toString());
             } catch (IOException ignored) {
             }
         });
 
-        // Stream stderr
-        executor.submit(() -> {
+        Future<?> stderr = executor.submit(() -> {
             try (InputStreamReader reader = new InputStreamReader(process.getErrorStream(), StandardCharsets.UTF_8)) {
                 char[] buf = new char[1024];
                 int n;
@@ -205,48 +207,67 @@ public class PythonExecutionWebSocketHandler extends TextWebSocketHandler {
                     synchronized (stderrAcc) {
                         stderrAcc.append(chunk);
                     }
-                    sendJson(session, Map.of("type", "stderr", "data", chunk));
+                    sendRunJson(session, process, Map.of("type", "stderr", "data", chunk));
                 }
             } catch (IOException ignored) {
             }
         });
 
-        // Wait for process completion or timeout
         executor.submit(() -> {
             try {
                 boolean finished = process.waitFor(90, TimeUnit.SECONDS);
                 if (!finished) {
+                    process.descendants().forEach(ProcessHandle::destroyForcibly);
                     process.destroyForcibly();
-                    sendJson(session, Map.of(
-                            "type", "stderr",
-                            "data", "\nExecution timed out after 90 seconds.\n"
-                    ));
                 }
+                awaitStream(stdout);
+                awaitStream(stderr);
                 int exitCode = finished ? process.exitValue() : 1;
                 long durationMs = System.currentTimeMillis() - startTime;
-
-                activeProcesses.remove(sessionId, process);
-                cleanupWorkDir(sessionId, workDir);
-
                 String fullStderr;
                 synchronized (stderrAcc) {
                     fullStderr = stderrAcc.toString();
                 }
-
-                Map<String, Object> errorHint = (exitCode != 0 && !fullStderr.isBlank())
-                        ? errorAnalyzer.analyzeError(fullStderr)
-                        : null;
-
                 Map<String, Object> exitMsg = new LinkedHashMap<>();
                 exitMsg.put("type", "exit");
                 exitMsg.put("code", exitCode);
                 exitMsg.put("durationMs", durationMs);
-                exitMsg.put("errorHint", errorHint);
-                sendJson(session, exitMsg);
+                exitMsg.put("timedOut", !finished);
+                exitMsg.put("errorHint", exitCode != 0 && !fullStderr.isBlank() ? errorAnalyzer.analyzeError(fullStderr) : null);
+                synchronized (session) {
+                    if (activeProcesses.remove(sessionId, process)) {
+                        if (!finished) {
+                            sendJson(session, Map.of("type", "stderr", "data", "\nExecution timed out after 90 seconds.\n"));
+                        }
+                        sendJson(session, exitMsg);
+                    }
+                }
             } catch (InterruptedException e) {
+                process.destroyForcibly();
+                activeProcesses.remove(sessionId, process);
                 Thread.currentThread().interrupt();
+            } finally {
+                cleanupWorkDir(sessionId, workDir);
             }
         });
+    }
+
+    private void awaitStream(Future<?> stream) throws InterruptedException {
+        try {
+            stream.get(2, TimeUnit.SECONDS);
+        } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
+            stream.cancel(true);
+        }
+    }
+
+    private void sendStdout(WebSocketSession session, Process process, String text) {
+        if (!text.isEmpty()) sendRunJson(session, process, Map.of("type", "stdout", "data", text));
+    }
+
+    private void sendRunJson(WebSocketSession session, Process process, Map<String, Object> message) {
+        synchronized (session) {
+            if (activeProcesses.get(session.getId()) == process) sendJson(session, message);
+        }
     }
 
     private void handleStdinCommand(WebSocketSession session, Map<String, Object> payload) {
@@ -258,7 +279,6 @@ public class PythonExecutionWebSocketHandler extends TextWebSocketHandler {
                 OutputStream os = process.getOutputStream();
                 os.write(line.getBytes(StandardCharsets.UTF_8));
                 os.flush();
-                sendJson(session, Map.of("type", "status", "status", "running"));
             } catch (IOException e) {
                 sendJson(session, Map.of(
                         "type", "stderr",
@@ -275,13 +295,16 @@ public class PythonExecutionWebSocketHandler extends TextWebSocketHandler {
 
     private void stopSessionProcess(WebSocketSession session, String reason) {
         String sessionId = session.getId();
-        Process proc = activeProcesses.remove(sessionId);
+        Process proc;
+        synchronized (session) {
+            proc = activeProcesses.remove(sessionId);
+            if (proc != null && session.isOpen()) {
+                sendJson(session, Map.of("type", "status", "status", reason));
+            }
+        }
         if (proc != null && proc.isAlive()) {
             proc.descendants().forEach(ProcessHandle::destroyForcibly);
             proc.destroyForcibly();
-            if (session != null && session.isOpen()) {
-                sendJson(session, Map.of("type", "status", "status", reason));
-            }
         }
         Path dir = activeWorkDirs.remove(sessionId);
         if (dir != null) {
