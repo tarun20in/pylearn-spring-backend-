@@ -1,6 +1,6 @@
 # ☕ PyLearn Spring Boot Backend (`pylearn-spring-backend`)
 
-A **Spring Boot 3.4** backend for the **PyLearn CBSE Studio** Angular application (`pylearn-angular`). It provides:
+A **Spring Boot 3.4** backend for the **PyLearn CBSE Studio** React application (`pylearn-react`). It provides:
 1. **Real-Time WebSocket Python Execution Engine (`ws://localhost:8080/ws`)** using `spring-boot-starter-websocket` (`PythonExecutionWebSocketHandler`) with full interactive `input()` streaming (`stdin`/`stdout`/`stderr`) and automated Python traceback analysis (`PythonErrorAnalyzerService`).
 2. **RESTful API (`http://localhost:8080/api/**`)** using `spring-boot-starter-web` (`PortalApiController` & `StudentProgressService`) for persisting CBSE chapter completion, practical file verification, and mock exam attempts.
 
@@ -17,7 +17,7 @@ pylearn-spring-backend/
 └── src/main/java/com/pylearn/backend/
     ├── PyLearnBackendApplication.java           # @SpringBootApplication entry point
     ├── config/
-    │   ├── CorsConfig.java                      # Global CORS config for Angular (localhost:4200)
+    │   ├── CorsConfig.java                      # Global CORS config for React (localhost:5173)
     │   └── WebSocketConfig.java                 # Registers /ws endpoint with allowed origins
     ├── controller/
     │   └── PortalApiController.java             # REST APIs (/api/health, /api/progress/**)
@@ -30,10 +30,10 @@ pylearn-spring-backend/
 
 ---
 
-## 🔌 Angular ↔ Spring Boot Communication Endpoints
+## 🔌 React ↔ Spring Boot Communication Endpoints
 
 ### 1. WebSocket Endpoint: `ws://localhost:8080/ws`
-Used by Angular's `PythonWsService` (`pylearn-angular/src/app/services/python-ws.service.ts`):
+Used by React's `PythonWsService` (`pylearn-react/src/hooks/usePythonWs.ts`):
 - **Client → Server (`run`)**:
   ```json
   {
@@ -64,7 +64,7 @@ Used by Angular's `PythonWsService` (`pylearn-angular/src/app/services/python-ws
   - `{"type": "exit", "code": 0, "durationMs": 115, "errorHint": {...}}`
 
 ### 2. REST API Endpoints: `http://localhost:8080/api`
-Used by Angular's `ProgressService` (`pylearn-angular/src/app/services/progress.service.ts`):
+Used by React's `ProgressService` client:
 - `GET  /api/health` — Returns backend status and active Python process count.
 - `GET  /api/progress` — Returns `{ completedChapters, completedPracticals, examAttempts }`.
 - `POST /api/progress/chapter/{chapterId}` — Toggles completion of a CBSE Class 10/12 chapter.
@@ -82,13 +82,13 @@ Used by Angular's `ProgressService` (`pylearn-angular/src/app/services/progress.
 
 ### Start Spring Boot Server (Port 8080)
 ```powershell
-cd pylearn-spring-backend
-mvn spring-boot:run
+cd pylearn-spring-backend-
+$env:SERVER_ADDRESS = '127.0.0.1'
+.\mvnw.cmd spring-boot:run
 ```
 
-### Start Angular Frontend (Port 4200)
-```powershell
-cd pylearn-angular
-npm.cmd start
-```
-Then open **`http://localhost:4200`** in your browser.
+### Start React Frontend
+
+See the [PyLearn React setup and smoke tests](https://github.com/tarun20in/pylearn-angular/tree/ui/ux). Clone the `ui/ux` branch alongside this checkout as `pylearn-react`.
+
+AstroBot's guided maps (`reach_beacon`, `blocked_path`, `relay_run`) are defined in `scripts/pyrover_simulation.py`. The Java service stops a simulation after ten seconds. This timeout is not isolation for untrusted code; keep the development runner on loopback.

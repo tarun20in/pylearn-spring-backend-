@@ -6,10 +6,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.*;
@@ -30,6 +29,8 @@ public class RoverSimulationService {
             return response;
         }
 
+        Process process = null;
+        Path outputPath = null;
         try {
             Map<String, Object> payload = new HashMap<>();
             payload.put("code", code);
@@ -44,21 +45,15 @@ public class RoverSimulationService {
             ProcessBuilder pb = new ProcessBuilder("python", scriptPath.toAbsolutePath().toString());
             pb.redirectErrorStream(true);
 
-            Process process = pb.start();
+            // Redirect output so waiting has a real deadline even if Python never closes stdout.
+            outputPath = Files.createTempFile("pylearn-rover-", ".out");
+            pb.redirectOutput(outputPath.toFile());
+            process = pb.start();
 
             // Send payload via STDIN
             try (OutputStreamWriter writer = new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8)) {
                 writer.write(jsonInput);
                 writer.flush();
-            }
-
-            // Read output
-            StringBuilder outputBuf = new StringBuilder();
-            try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = reader.readLine()) != null) {
-                    outputBuf.append(line).append("\n");
-                }
             }
 
             boolean finished = process.waitFor(10, TimeUnit.SECONDS);
@@ -69,7 +64,7 @@ public class RoverSimulationService {
                 return response;
             }
 
-            String fullOutput = outputBuf.toString();
+            String fullOutput = Files.readString(outputPath, StandardCharsets.UTF_8);
             String prefix = "__PYROVER_SIMULATION_RESULT__:";
             int idx = fullOutput.indexOf(prefix);
             if (idx != -1) {
@@ -86,7 +81,17 @@ public class RoverSimulationService {
             log.error("Rover simulation error: {}", e.getMessage(), e);
             response.put("success", false);
             response.put("error", "Internal simulation error: " + e.getMessage());
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             return response;
+        } finally {
+            if (process != null && process.isAlive()) process.destroyForcibly();
+            if (outputPath != null) {
+                try {
+                    Files.deleteIfExists(outputPath);
+                } catch (Exception e) {
+                    log.debug("Could not remove rover output", e);
+                }
+            }
         }
     }
 

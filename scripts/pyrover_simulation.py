@@ -24,8 +24,8 @@ class RoverEnvironment:
 
     def __init__(self, mission_id="free_explore", seed=42, width=16, height=16, custom_config=None):
         self.mission_id = mission_id
-        self.width = width
-        self.height = height
+        self.width = 8 if mission_id in ('reach_beacon', 'blocked_path', 'relay_run') else width
+        self.height = 8 if mission_id in ('reach_beacon', 'blocked_path', 'relay_run') else height
         self.seed = seed
         random.seed(seed)
 
@@ -44,6 +44,7 @@ class RoverEnvironment:
         # Grid matrix: (x, z) -> {'type': 'empty' | 'crystal' | 'rock' | 'monolith' | 'beacon', ...}
         self.grid = {}
         self.setup_world(custom_config)
+        self.initial_rover = {'x': self.rover_x, 'z': self.rover_z, 'heading': self.rover_heading}
 
     def setup_world(self, custom_config=None):
         # Default empty tiles
@@ -51,7 +52,27 @@ class RoverEnvironment:
             for z in range(self.height):
                 self.grid[(x, z)] = {"type": "empty"}
 
-        if self.mission_id == "first_landing":
+        self.objective = None
+        if self.mission_id == "reach_beacon":
+            self.rover_x, self.rover_z = 2, 3
+            self.rover_heading = 'EAST'
+            self.objective = {"x": 5, "z": 3, "label": "Signal beacon"}
+
+        elif self.mission_id == "blocked_path":
+            self.rover_x, self.rover_z = 2, 3
+            self.rover_heading = 'EAST'
+            if self.seed == 43:
+                self.objective = {"x": 3, "z": 3, "label": "Clear-path beacon"}
+            else:
+                self.grid[(3, 3)] = {"type": "rock"}
+                self.objective = {"x": 2, "z": 4, "label": "Detour beacon"}
+
+        elif self.mission_id == "relay_run":
+            self.rover_x, self.rover_z = 1, 3
+            self.rover_heading = 'EAST'
+            self.objective = {"x": 6 if self.seed == 43 else 3, "z": 3, "label": "Relay beacon"}
+
+        elif self.mission_id == "first_landing":
             # Simple landing strip with crystal at end
             self.rover_x, self.rover_z = 2, 8
             self.rover_heading = 'EAST'
@@ -293,6 +314,11 @@ class RoverEnvironment:
         self._record_action("PLACE_BEACON", {"pos": [self.rover_x, self.rover_z], "label": str(label)})
         return beacon_id
 
+    def distance_to_beacon(self):
+        if self.objective is None:
+            return 0
+        return abs(self.objective["x"] - self.rover_x) + abs(self.objective["z"] - self.rover_z)
+
     def get_pos(self):
         return (self.rover_x, self.rover_z)
 
@@ -331,6 +357,7 @@ class RoverProxy:
     def is_obstacle_ahead(self): return self._env.is_obstacle_ahead()
     def mine(self): return self._env.mine()
     def place_beacon(self, label=""): return self._env.place_beacon(label)
+    def distance_to_beacon(self): return self._env.distance_to_beacon()
     def get_pos(self): return self._env.get_pos()
     def get_heading(self): return self._env.get_heading()
 
@@ -407,7 +434,67 @@ def run_simulation(code: str, mission_id="free_explore", seed=42, custom_config=
     # Evaluate mission success criteria
     mission_completed = False
     mission_message = ""
-    if mission_id == "first_landing":
+    if mission_id == "reach_beacon":
+        goal_x, goal_z = env.objective["x"], env.objective["z"]
+        dx, dz = goal_x - env.rover_x, goal_z - env.rover_z
+        distance = abs(dx) + abs(dz)
+        mission_completed = distance == 0 and error_str is None
+        if mission_completed:
+            mission_message = "Beacon reached! AstroBot stopped on the gold tile."
+        elif error_str is not None:
+            mission_message = "Fix the Python error before checking the beacon."
+        elif dz != 0:
+            mission_message = f"AstroBot is {distance} tiles from the beacon. Stay on the starting row; forward moves in the direction AstroBot faces."
+        elif dx < 0:
+            mission_message = f"AstroBot went {abs(dx)} {'tile' if dx == -1 else 'tiles'} past the beacon. Use fewer forward steps."
+        else:
+            mission_message = f"AstroBot is {dx} {'tile' if dx == 1 else 'tiles'} short. The number inside rover.forward(...) is how many tiles it moves."
+
+    elif mission_id == "blocked_path":
+        is_clear = seed == 43
+        goal = (env.objective["x"], env.objective["z"])
+        first_drive = next((action for action in env.actions if action["type"] in
+                            ("FORWARD", "BACKWARD", "JUMP", "JUMP_FAILED")), None)
+        bad_move = any(action["type"] in ("COLLIDE_OBSTACLE", "COLLIDE_BOUNDS", "JUMP_FAILED")
+                       for action in env.actions)
+        correct_first_drive = (first_drive is not None and first_drive["type"] == "FORWARD"
+                               and tuple(first_drive["pos"]) == goal)
+        mission_completed = (error_str is None and not bad_move and correct_first_drive
+                             and (env.rover_x, env.rover_z) == goal)
+        if error_str is not None:
+            mission_message = "Fix the Python error and run both maps again."
+        elif mission_completed:
+            mission_message = "Went straight to the beacon." if is_clear else "Turned right and reached the beacon without hitting the rock."
+        elif bad_move:
+            mission_message = "AstroBot hit an obstacle or boundary. Check ahead before moving."
+        elif is_clear:
+            mission_message = "The path is clear. In the else branch, drive straight to the beacon one tile east."
+        else:
+            mission_message = "There is a rock ahead. In the if branch, turn right, then drive one tile to the beacon."
+
+    elif mission_id == "relay_run":
+        goal = (env.objective["x"], env.objective["z"])
+        start = env.initial_rover["x"]
+        length = goal[0] - start
+        travel_types = {"FORWARD", "BACKWARD", "JUMP", "JUMP_FAILED", "COLLIDE_OBSTACLE", "COLLIDE_BOUNDS"}
+        travel = [(a["type"], tuple(a["pos"])) for a in env.actions if a["type"] in travel_types]
+        route = [("FORWARD", (x, goal[1])) for x in range(start + 1, goal[0] + 1)]
+        mission_completed = error_str is None and travel == route and (env.rover_x, env.rover_z) == goal
+        if error_str is not None:
+            mission_message = "Fix the Python error, then run both routes again."
+        elif mission_completed:
+            mission_message = f"Beacon reached in {length} forward steps."
+        elif not travel:
+            mission_message = "AstroBot did not move. Replace pass with one forward step inside the loop."
+        elif travel == route[:len(travel)]:
+            left = length - len(travel)
+            mission_message = f"AstroBot stopped {left} {'tile' if left == 1 else 'tiles'} short. Repeat once for each tile."
+        elif travel[:length] == route:
+            mission_message = "AstroBot went beyond the beacon. Use the distance from this map, not a fixed number."
+        else:
+            mission_message = "Stay on the starting row and move straight east to the beacon."
+
+    elif mission_id == "first_landing":
         mission_completed = env.crystals_mined >= 1 or env.rover_x >= 10
         mission_message = "Touchdown confirmed! Waypoint achieved." if mission_completed else "Drive to the Alpha Relay beacon."
     elif mission_id == "spiral_harvester":
@@ -432,12 +519,9 @@ def run_simulation(code: str, mission_id="free_explore", seed=42, custom_config=
             "seed": seed,
             "initialCrystals": initial_crystals,
             "obstacles": obstacles,
+            "objective": env.objective,
         },
-        "initialRover": {
-            "x": env.width // 2 if mission_id not in ("first_landing", "crater_labyrinth") else (2 if mission_id == "first_landing" else 1),
-            "z": env.height // 2 if mission_id not in ("first_landing", "crater_labyrinth") else (8 if mission_id == "first_landing" else 1),
-            "heading": 'EAST' if mission_id in ("first_landing", "crater_labyrinth") else 'NORTH',
-        },
+        "initialRover": env.initial_rover,
         "actions": env.actions,
         "logs": output_logs,
         "finalCrystals": env.crystals_mined,
