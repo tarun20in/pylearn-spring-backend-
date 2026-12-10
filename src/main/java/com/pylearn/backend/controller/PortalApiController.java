@@ -23,6 +23,7 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.File;
+import jakarta.servlet.http.HttpServletRequest;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -65,11 +66,11 @@ public class PortalApiController {
     }
 
     @GetMapping("/health")
-    public ResponseEntity<Map<String, Object>> healthCheck() {
+    public ResponseEntity<Map<String, Object>> healthCheck(HttpServletRequest request) {
         Map<String, Object> status = new LinkedHashMap<>();
         status.put("status", "UP");
         status.put("backend", "Spring Boot 3.4 + Spring Security (Java Web + WebSocket)");
-        status.put("wsEndpoint", "ws://localhost:8080/ws");
+        status.put("wsEndpoint", String.format("%s://127.0.0.1:%d/ws", request.isSecure() ? "wss" : "ws", request.getLocalPort()));
         status.put("activePythonProcesses", wsHandler.getActiveSessionCount());
         return ResponseEntity.ok(status);
     }
